@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>生产环节与溯源仪表盘</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <h1>生产环节与溯源仪表盘</h1>
+
+    <div id="auth">
+      <form id="login-form">
+        <label for="username">用户名</label>
+        <input type="text" id="username" placeholder="用户名" required />
+        <label for="password">密码</label>
+        <input type="password" id="password" placeholder="密码" required />
+        <button type="submit">登录</button>
+      </form>
+      <div id="user-info" style="display:none"></div>
+    </div>
+
+    <div id="dataset-tabs" class="tabs">
+      <button data-dataset="process" class="tab active">生产环节记录</button>
+      <button data-dataset="equiprel" class="tab">生产设备关联</button>
+      <button data-dataset="matrel" class="tab">原材料溯源关联</button>
+    </div>
+
+    <div class="toolbar">
+      <label for="search" class="sr-only">搜索</label>
+      <input id="search" type="text" placeholder="搜索...（按当前表字段包含匹配）" />
+      <div class="pager">
+        <button id="prev-page">上一页</button>
+        <span id="page-info">第 1 页</span>
+        <button id="next-page">下一页</button>
+      </div>
+    </div>
+
+    <div id="error" class="error" style="display:none"></div>
+    <div id="loading" class="loading" style="display:none">加载中...</div>
+
+    <div id="admin-panel" style="display:none">
+      <h2 id="form-title">创建</h2>
+      <form id="create-form"></form>
+    </div>
+
+    <div class="table-wrap">
+      <table id="data-table">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="empty" class="empty" style="display:none">暂无数据</div>
+  </div>
+
+  <script>
+    let token = null;
+    let role = 'guest';
+    let current = 'process';
+    let allRows = [];
+    let page = 1;
+    const pageSize = 10;
+
+    const endpoints = {
+      process: { list: '/production-process-records', create: '/production-process-records', del: (id) => `/production-process-records/${id}` },
+      equiprel: { list: '/production-equipment-relations', create: '/production-equipment-relations', del: (id) => `/production-equipment-relations/${id}` },
+      matrel: { list: '/raw-material-trace-relations', create: '/raw-material-trace-relations', del: (id) => `/raw-material-trace-relations/${id}` },
+    };
+
+    const tableSchemas = {
+      process: {
+        headers: ['ProcessRecordID','OrderID','PartID','ProcessName','WorkshopID','StartTime','EndTime','EquipmentIDs','OperatorID','Status','AbnormalReason','QualityCheck','Duration(min)','Actions'],
+        row: (p) => [p.processrecordid, p.orderid, p.partid, p.processname, p.workshopid, new Date(p.starttime).toLocaleString(), p.endtime ? new Date(p.endtime).toLocaleString() : '', p.equipmentids, p.operatorid, p.processstatus, p.abnormalreason || '', p.qualitycheckresult, p.processduration ?? '', actionButtons(p.processrecordid)],
+        idField: 'processrecordid',
+      },
+      equiprel: {
+        headers: ['RelationID','ProcessRecordID','EquipmentID','Usage(min)','RunningStatus','MaintenanceNeeded','Actions'],
+        row: (e) => [e.relationid, e.processrecordid, e.equipmentid, e.usageduration_minutes, e.runningstatus, e.maintenanceneeded, actionButtons(e.relationid)],
+        idField: 'relationid',
+      },
+      matrel: {
+        headers: ['RelationID','PartID','RawMaterialID','Usage','MaterialBatchNo','SupplierID','InboundTime','Actions'],
+        row: (m) => [m.relationid, m.partid, m.rawmaterialid, m.rawmaterialusage, m.materialbatchno, m.supplierid, new Date(m.inboundtime).toLocaleString(), actionButtons(m.relationid)],
+        idField: 'relationid',
+      },
+    };
+
+    function setLoading(on) {
+      document.getElementById('loading').style.display = on ? 'block' : 'none';
+    }
+    function showError(msg) {
+      const el = document.getElementById('error');
+      el.textContent = msg || '';
+      el.style.display = msg ? 'block' : 'none';
+    }
+    function toggleEmpty(show) {
+      document.getElementById('empty').style.display = show ? 'block' : 'none';
+    }
+
+    function actionButtons(id) {
+      return role === 'admin' ? `<button class="delete-btn" data-id="${id}">删除</button>` : '';
+    }
+
+    function renderTableHeader(headers) {
+      const thead = document.querySelector('#data-table thead');
+      thead.innerHTML = `<tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>`;
+    }
+
+    function renderPage() {
+      const tbody = document.querySelector('#data-table tbody');
+      const search = document.getElementById('search').value.trim().toLowerCase();
+      const filtered = !search ? allRows : allRows.filter(r => JSON.stringify(r).toLowerCase().includes(search));
+      const total = filtered.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(page, maxPage);
+      document.getElementById('page-info').textContent = `第 ${page} 页 / 共 ${maxPage} 页（${total} 条）`;
+      tbody.innerHTML = '';
+      toggleEmpty(total === 0);
+      const start = (page - 1) * pageSize;
+      const slice = filtered.slice(start, start + pageSize);
+      for (const row of slice) {
+        const tr = document.createElement('tr');
+        const cells = tableSchemas[current].row(row);
+        tr.innerHTML = cells.map(c => `<td title="${String(c).replace(/"/g,'&quot;')}">${c}</td>`).join('');
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function fetchList() {
+      setLoading(true);
+      showError('');
+      toggleEmpty(false);
+      try {
+        const res = await fetch(endpoints[current].list);
+        if (!res.ok) {
+          showError(`加载失败: ${res.status}`);
+          allRows = [];
+          renderPage();
+          return;
+        }
+        allRows = await res.json();
+        page = 1;
+        renderPage();
+      } catch (e) {
+        showError(e.message || '加载失败');
+        allRows = [];
+        renderPage();
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    function renderForm() {
+      const panel = document.getElementById('admin-panel');
+      panel.style.display = role === 'admin' ? 'block' : 'none';
+      const form = document.getElementById('create-form');
+      if (current === 'process') {
+        form.innerHTML = `
+          <input name="processrecordid" placeholder="ProcessRecordID" required />
+          <input name="orderid" placeholder="OrderID" required />
+          <input name="partid" placeholder="PartID" required />
+          <select name="processname">
+            <option>原材料入库</option>
+            <option>粗加工</option>
+            <option>精加工</option>
+            <option>组装</option>
+            <option>质检</option>
+            <option>出库</option>
+          </select>
+          <input name="workshopid" placeholder="WorkshopID" required />
+          <input name="equipmentids" placeholder="EquipmentIDs(逗号分隔)" required />
+          <input name="operatorid" placeholder="OperatorID" required />
+          <select name="processstatus">
+            <option>待开始</option>
+            <option>进行中</option>
+            <option>已完成</option>
+            <option>异常终止</option>
+          </select>
+          <input name="abnormalreason" placeholder="AbnormalReason(可选)" />
+          <select name="qualitycheckresult">
+            <option>待检测</option>
+            <option>合格</option>
+            <option>不合格</option>
+          </select>
+          <input name="processduration" type="number" min="0" placeholder="Duration(min, 可选)" />
+          <button type="submit">创建</button>`;
+      } else if (current === 'equiprel') {
+        form.innerHTML = `
+          <input name="relationid" placeholder="RelationID" required />
+          <input name="processrecordid" placeholder="ProcessRecordID" required />
+          <input name="equipmentid" placeholder="EquipmentID" required />
+          <input name="usageduration_minutes" type="number" min="0" placeholder="Usage(min)" required />
+          <select name="runningstatus">
+            <option>正常</option>
+            <option>异常</option>
+          </select>
+          <select name="maintenanceneeded">
+            <option>无</option>
+            <option>有</option>
+          </select>
+          <button type="submit">创建</button>`;
+      } else if (current === 'matrel') {
+        form.innerHTML = `
+          <input name="relationid" placeholder="RelationID" required />
+          <input name="partid" placeholder="PartID" required />
+          <input name="rawmaterialid" placeholder="RawMaterialID" required />
+          <input name="rawmaterialusage" type="number" step="0.01" min="0" placeholder="Usage" required />
+          <input name="materialbatchno" placeholder="MaterialBatchNo" required />
+          <input name="supplierid" placeholder="SupplierID" required />
+          <button type="submit">创建</button>`;
+      }
+    }
+
+    async function switchDataset(ds) {
+      current = ds;
+      document.querySelectorAll('#dataset-tabs .tab').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-dataset') === ds));
+      renderTableHeader(tableSchemas[current].headers);
+      renderForm();
+      await fetchList();
+    }
+
+    document.getElementById('dataset-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab');
+      if (!btn) return;
+      const ds = btn.getAttribute('data-dataset');
+      switchDataset(ds);
+    });
+
+    document.getElementById('search').addEventListener('input', () => {
+      page = 1;
+      renderPage();
+    });
+    document.getElementById('prev-page').addEventListener('click', () => {
+      page = Math.max(1, page - 1);
+      renderPage();
+    });
+    document.getElementById('next-page').addEventListener('click', () => {
+      const total = allRows.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(maxPage, page + 1);
+      renderPage();
+    });
+
+    document.getElementById('create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const fd = new FormData(e.target);
+      let body;
+      if (current === 'process') {
+        body = {
+          processrecordid: fd.get('processrecordid').trim(),
+          orderid: fd.get('orderid').trim(),
+          partid: fd.get('partid').trim(),
+          processname: fd.get('processname'),
+          workshopid: fd.get('workshopid').trim(),
+          equipmentids: fd.get('equipmentids').trim(),
+          operatorid: fd.get('operatorid').trim(),
+          processstatus: fd.get('processstatus'),
+          abnormalreason: (fd.get('abnormalreason')||'').trim() || null,
+          qualitycheckresult: fd.get('qualitycheckresult'),
+          processduration: fd.get('processduration') ? parseInt(fd.get('processduration'), 10) : null,
+        };
+      } else if (current === 'equiprel') {
+        body = {
+          relationid: fd.get('relationid').trim(),
+          processrecordid: fd.get('processrecordid').trim(),
+          equipmentid: fd.get('equipmentid').trim(),
+          usageduration_minutes: parseInt(fd.get('usageduration_minutes'), 10),
+          runningstatus: fd.get('runningstatus'),
+          maintenanceneeded: fd.get('maintenanceneeded'),
+        };
+      } else if (current === 'matrel') {
+        body = {
+          relationid: fd.get('relationid').trim(),
+          partid: fd.get('partid').trim(),
+          rawmaterialid: fd.get('rawmaterialid').trim(),
+          rawmaterialusage: parseFloat(fd.get('rawmaterialusage')),
+          materialbatchno: fd.get('materialbatchno').trim(),
+          supplierid: fd.get('supplierid').trim(),
+        };
+      }
+      const res = await fetch(endpoints[current].create, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '操作失败');
+        } catch { alert('操作失败'); }
+      }
+      e.target.reset();
+      await fetchList();
+    });
+
+    document.querySelector('#data-table').addEventListener('click', async (e) => {
+      const btn = e.target.closest('.delete-btn');
+      if (!btn) return;
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const id = btn.getAttribute('data-id');
+      const res = await fetch(endpoints[current].del(id), { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok && res.status !== 204) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '删除失败');
+        } catch { alert('删除失败'); }
+      }
+      await fetchList();
+    });
+
+    async function refreshUser() {
+      if (!token) {
+        role = 'guest';
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const res = await fetch('/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) {
+        role = 'guest';
+        token = null;
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const me = await res.json();
+      role = me.role;
+      const info = document.getElementById('user-info');
+      info.textContent = `已登录: ${me.username} (${me.role})`;
+      info.style.display = 'block';
+      document.getElementById('admin-panel').style.display = role === 'admin' ? 'block' : 'none';
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const body = new URLSearchParams();
+      body.append('username', username);
+      body.append('password', password);
+      body.append('grant_type', 'password');
+      const res = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      if (!res.ok) {
+        const data = await res.json();
+        alert(data.detail || '登录失败');
+        return;
+      }
+      const data = await res.json();
+      token = data.access_token;
+      await refreshUser();
+      await switchDataset(current);
+    });
+
+    // Initial render
+    refreshUser();
+    switchDataset('process');
+  </script>
+</body>
+</html>
